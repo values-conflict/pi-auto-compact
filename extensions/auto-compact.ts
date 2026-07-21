@@ -261,6 +261,15 @@ export default function autoCompact(pi: ExtensionAPI) {
   let lastEstimatedTokens = 0;
   let truncationAppliedThisTurn = false;
 
+  /**
+   * Cooldown: after auto-compaction completes, block new triggers for a short
+   * window. This prevents the "Already compacted" error caused by the follow-up
+   * nudge starting a turn whose `turn_start` fires while pi is still settling its
+   * internal state from the just-finished compaction.
+   */
+  const COOLDOWN_MS = 3000;
+  let cooldownUntil = 0;
+
   // Phase-specific follow-up nudges, sent only when auto-compaction completes
   // and the agent is still idle. Manual `/compact` never reaches this path.
   type AutoCompactPhase = "pre-turn" | "mid-turn" | "emergency" | "session-resume";
@@ -280,24 +289,29 @@ export default function autoCompact(pi: ExtensionAPI) {
     ctx.compact({
       customInstructions,
       onComplete: () => {
-        pendingCompaction = false;
-        // ctx.compact() aborts the running agent, so we generally see
-        // isIdle() === true here. But pi also flushes its own
-        // `compactionQueuedMessages` (anything the user typed during
-        // summarisation) synchronously off the `compaction_end` event,
-        // and that flush runs `session.prompt()` without streamingBehavior.
-        //
-        // If we send our nudge in the same tick we race that flush:
-        // whoever reaches `agent.run()` first sets isStreaming=true, and
-        // the other prompt() throws "Agent is already processing", which
-        // pi surfaces as "Failed to send queued message: ...".
-        //
-        // Defer past all pending microtasks so that flush's prompt() has
-        // settled into its final state. After setImmediate, isIdle()
-        // honestly reflects whether anything else is about to drive a
-        // turn. If something is, the new input acts as the follow-up and
-        // we stay quiet; otherwise we kick the agent ourselves.
+        // Keep the guard active through the follow-up nudge cycle.
+        // We defer resetting it so that any events fired by sendUserMessage
+        // (e.g. turn_start) still see pendingCompaction === true and bail out.
         setImmediate(() => {
+          pendingCompaction = false;
+          cooldownUntil = Date.now() + COOLDOWN_MS;
+
+          // ctx.compact() aborts the running agent, so we generally see
+          // isIdle() === true here. But pi also flushes its own
+          // `compactionQueuedMessages` (anything the user typed during
+          // summarisation) synchronously off the `compaction_end` event,
+          // and that flush runs `session.prompt()` without streamingBehavior.
+          //
+          // If we send our nudge in the same tick we race that flush:
+          // whoever reaches `agent.run()` first sets isStreaming=true, and
+          // the other prompt() throws "Agent is already processing", which
+          // pi surfaces as "Failed to send queued message: ...".
+          //
+          // Defer past all pending microtasks so that flush's prompt() has
+          // settled into its final state. After setImmediate, isIdle()
+          // honestly reflects whether anything else is about to drive a
+          // turn. If something is, the new input acts as the follow-up and
+          // we stay quiet; otherwise we kick the agent ourselves.
           if (ctx.isIdle()) {
             pi.sendUserMessage(AUTO_COMPACT_FOLLOW_UP[phase]);
           }
@@ -356,8 +370,15 @@ export default function autoCompact(pi: ExtensionAPI) {
     return lastEstimatedTokens;
   };
 
+  /**
+   * Check whether we are inside the post-compaction cooldown window.
+   */
+  const isCoolingDown = (): boolean => Date.now() < cooldownUntil;
+
   pi.on("turn_start", async (event, ctx) => {
     truncationAppliedThisTurn = false;
+    if (isCoolingDown()) return; // skip checks right after compaction
+
     const tokens = getTokenUsage(ctx);
 
     if (tokens >= cachedAutoCompactLimit) {
@@ -403,6 +424,8 @@ export default function autoCompact(pi: ExtensionAPI) {
     }
     if (!hasToolCalls) return;
 
+    if (isCoolingDown()) return; // skip checks right after compaction
+
     const tokens = getTokenUsage(ctx);
     if (tokens >= cachedAutoCompactLimit && !pendingCompaction) {
       triggerAutoCompact(
@@ -413,10 +436,20 @@ export default function autoCompact(pi: ExtensionAPI) {
     }
   });
 
-  pi.on("session_start", async (event, ctx) => {
+  /**
+   * Reset all extension state. Called on session start and after /tree rewinds
+   * so that stale cached values (lastEstimatedTokens, etc.) don't cause incorrect
+   * compaction decisions.
+   */
+  const resetState = () => {
     pendingCompaction = false;
     truncationAppliedThisTurn = false;
     lastEstimatedTokens = 0;
+    cooldownUntil = 0;
+  };
+
+  pi.on("session_start", async (event, ctx) => {
+    resetState();
 
     await restoreSettings();
 
@@ -430,6 +463,16 @@ export default function autoCompact(pi: ExtensionAPI) {
         }
       }
     }
+  });
+
+  /**
+   * Handle /tree rewind: pi fires `session_tree` after the user navigates to a
+   * different point in conversation history. We must reset all cached state so
+   * that subsequent checks use fresh data from ctx.getContextUsage() rather than
+   * stale pre-rewind values (which would incorrectly trigger compaction).
+   */
+  pi.on("session_tree", async (_event, _ctx) => {
+    resetState();
   });
 
 
